@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -74,6 +74,7 @@ class Records:
         self.workspace = path / "workspace"
         self._lock = threading.Lock()
         self._files: dict[str, Any] = {}
+        self.on_event: Callable[[dict[str, Any]], None] | None = None
         self.t0 = time.time()
 
     def _append(self, name: str, record: dict[str, Any]) -> None:
@@ -87,6 +88,12 @@ class Records:
 
     def event(self, record: dict[str, Any]) -> None:
         self._append("events.jsonl", {"t": round(time.time() - self.t0, 3), **record})
+        self.notify(record)
+
+    def notify(self, record: dict[str, Any]) -> None:
+        """Display live events without duplicating cell data in events.jsonl."""
+        if self.on_event is not None:
+            self.on_event(record)
 
     def state(self, record: dict[str, Any]) -> None:
         self._append("states.jsonl", record)
@@ -94,6 +101,7 @@ class Records:
     def cell(self, number: int, code: str, record: dict[str, Any]) -> None:
         (self.dir / "cells" / f"{number:03d}.py").write_text(code, encoding="utf-8")
         self._append("cells.jsonl", {"cell": number, "t": round(time.time() - self.t0, 3), "code": code, **record})
+        self.notify({"kind": "cell_result", "cell": number, **record})
 
     def picture(self, number: int, kind: str, data: bytes) -> str:
         name = f"pictures/{number:03d}_{_clean(kind)}.jpg"

@@ -190,7 +190,9 @@ class Episode:
         self.open_s = round(self.t_agent - self.t0, 1)
         self.deadline = self.t_agent + session.deadline_budgets * s.budget_s
         self.tools = session.tools()
-        self.conv = Conversation(cards.system_prompt(session.prompt_folder(), variant=session.prompt_variant()),
+        task_only = session.bench == "piper"
+        system = cards.system_prompt(session.prompt_folder(), variant=session.prompt_variant())
+        self.conv = Conversation(system,
                                  images_max=s.images_max, images_low=s.images_low,
                                  bytes_max=s.images_bytes_max, quality=s.jpeg_quality)
         if s.script:
@@ -216,19 +218,23 @@ class Episode:
                              total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event,
                              timing=session.timing)
         self.kernel.start()
-        text, self.used = session.card(s)
-        text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
-                 f"{session.timing_note()}\n")
-        pictures = [self._keep(self.conv.picture(image, f"{cam} at the start", pinned=True, kind=f"start_{cam}"))
-                    for cam, image in session.start_pictures()]
+        if task_only:
+            text, self.used = session.instruction, {"instruction": session.instruction}
+            pictures = []
+        else:
+            text, self.used = session.card(s)
+            text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
+                     f"{session.timing_note()}\n")
+            pictures = [self._keep(self.conv.picture(image, f"{cam} at the start", pinned=True, kind=f"start_{cam}"))
+                        for cam, image in session.start_pictures()]
         self.conv.user(text, pictures)
-        self.rec.write_text("prompt.md", self.conv.messages[0]["content"] + "\n\n" + text)
+        self.rec.write_text("prompt.md", system + "\n\n" + text)
         self.rec.event({"kind": "start", "settings": self._settings_record(), "card": self.used,
                         "perception": session.perception})
 
     def _loop(self) -> None:
         s = self.s
-        nudges = s.nudges
+        nudges = 0 if self.session.bench == "piper" else s.nudges
         private_terminal_feedback = self.session.private_terminal_feedback
         while True:
             if self.session.over:
@@ -344,6 +350,7 @@ class Episode:
         number = self.cells
         session = self.session
         before = session.step
+        self.rec.notify({"kind": "cell_start", "cell": number, "code": code})
         result = self.kernel.run(code)
         for c in result.calls:
             self.robot_calls[c["name"]] = self.robot_calls.get(c["name"], 0) + 1
@@ -365,7 +372,13 @@ class Episode:
                                      "calls": result.calls, "step_before": before, "step_after": after,
                                      "turn": self.turns})
         if moved:
-            self.rec.frames(f"cell{number:03d}", session.frames())
+            try:
+                self.rec.frames(f"cell{number:03d}", session.frames())
+            except Exception as exc:
+                if session.bench != "piper":
+                    raise
+                self.rec.event({"kind": "frame_warning", "cell": number,
+                                "error": f"{type(exc).__name__}: {exc}"})
         return text
 
     def _over_text(self) -> str:
