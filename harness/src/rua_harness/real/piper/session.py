@@ -49,8 +49,12 @@ class Host(ArmHost):
         result.controller = self.session.parent.ros.status[self.session.arm].copy()
         return result
 
-    def _move(self, res, *args, **kwargs):
-        result = super()._move(res, *args, **kwargs)
+    def _move(self, res, target, angles, dry_run, rot=None):
+        if res.get("goto_adjusted"):
+            from ...benches.pose import nearest
+            rot = res["end"][:3, :3]
+            angles = nearest(angles_of(rot), angles)
+        result = super()._move(res, target, angles, dry_run, rot=rot)
         result.notes.append(res["reach"]["why"])
         return PiperMove(controller=self.session.parent.ros.status[self.session.arm].copy(), **vars(result))
 
@@ -102,6 +106,64 @@ class Backend:
     def over_reason(self):
         return "PiPER step budget exhausted"
 
+    def _goto_ik(self, pose, current):
+        """Keep the requested TCP position and search for the smallest rotation change."""
+        from scipy.optimize import least_squares
+        from scipy.spatial.transform import Rotation
+        from .preview import LOW, HIGH, POS_TOL, ROT_TOL
+
+        margin = np.radians(5)
+        bounds = LOW + margin, HIGH - margin
+        xyz, rot = pose[:3, 3], pose[:3, :3]
+        x, y, _ = self.model.base[:3, :3].T @ (xyz - self.model.base[:3, 3])
+        heading = np.degrees(np.arctan2(y, x))
+        seeds = [current] + [np.radians([a, 80, -85, 0, b, c])
+                             for a in (heading, 0)
+                             for b, c in ((40, 0), (-40, 0), (30, 140), (-30, -140))]
+
+        def residual(q, weight):
+            tcp = self.model.tcp(q)
+            delta = Rotation.from_matrix(tcp[:3, :3] @ rot.T).as_rotvec()
+            return np.r_[(tcp[:3, 3] - xyz) / POS_TOL, weight * delta]
+
+        # Try the exact request first. For each wrist branch, then minimize
+        # rotation in radians while keeping translation scaled in millimetres.
+        starts = []
+        best = None
+        for seed in seeds:
+            fit = least_squares(residual, np.clip(seed, *bounds), bounds=bounds,
+                                args=(1 / ROT_TOL,), max_nfev=70)
+            if np.linalg.norm(fit.fun[:3]) <= 1 and np.linalg.norm(fit.fun[3:]) <= 1:
+                best = 0., fit.x
+                break
+            starts.append(fit.x)
+        if best is None:
+            for start in starts:
+                fit = least_squares(residual, start, bounds=bounds, args=(1.,), max_nfev=120)
+                angle = np.linalg.norm(fit.fun[3:])
+                if np.linalg.norm(fit.fun[:3]) > 1 or angle > np.radians(20):
+                    continue
+                if best is None or angle < best[0]:
+                    best = angle, fit.x
+        if best is None:
+            return pose, dict(ok=False, why="IK: no solution found at fixed XYZ within "
+                              "20 deg rotation and 5 deg joint margins")
+
+        angle, q = best
+        tcp = self.model.tcp(q)
+        goal = pose.copy()
+        if angle:
+            goal[:3, :3] = tcp[:3, :3]
+        err = float(np.linalg.norm(tcp[:3, 3] - xyz))
+        deg = turn_deg(tcp[:3, :3], goal[:3, :3])
+        margins = np.minimum(q - LOW, HIGH - q)
+        j = int(np.argmin(margins))
+        why = (f"IK OK: rotation adjustment {np.degrees(angle):.2f} deg, "
+               f"q_deg={np.degrees(q).round(2).tolist()}, min margin J{j+1}="
+               f"{np.degrees(margins[j]):.2f} deg, error={err*1000:.2f} mm/{deg:.2f} deg")
+        return goal, dict(ok=True, why=why, err_m=err, err_deg=deg,
+                          limit_margin=float(margins[j]))
+
     def call(self, op, **kw):
         session = self.parent
         if op == "wait":
@@ -121,7 +183,14 @@ class Backend:
             opening = kw["opening"]
             topic, target, goal = "gripper", opening * GAP, tcp
         elif op == "goto":
-            topic, target, goal = "move_p", kw["pose"], kw["pose"]
+            goal, reach = self._goto_ik(kw["pose"], session.state[self.arm][:6])
+            adjusted = not np.array_equal(goal, kw["pose"])
+            if dry:
+                return dict(result=dict(end=goal, moved=False, steps=0, reach=reach,
+                                        goto_adjusted=adjusted))
+            if not reach["ok"]:
+                raise Refused(reach["why"])
+            topic, target = "move_p", goal
         elif op == "arc":
             poses = arc_poses(tcp, **kw)
             goal = poses[-1]
@@ -157,6 +226,9 @@ class Backend:
         res = dict(end=goal, goal=goal, reach=dict(ok=True, why=why), moved=True,
                    reached=op == "goto", blocked=False, steps=1, err_m=err, err_deg=deg,
                    home_m=err, home_deg=deg)
+        if op == "goto":
+            res["goto_adjusted"] = adjusted
+            res["reach"]["why"] += " " + reach["why"]
         if op == "gripper":
             # The initial width sample cannot confirm a completed grasp.
             res.update(width=obs["width"], level=1 - 2 * obs["width"] / GAP, goal=1 - 2 * opening)
